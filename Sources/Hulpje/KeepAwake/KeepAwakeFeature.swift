@@ -1,33 +1,117 @@
 import AppKit
+import IOKit
 import IOKit.pwr_mgt
 
-/// Amphetamine's one job, without the timers: while this is on, neither the Mac nor
-/// the display goes to sleep. No duration. On stays on, across restarts, until it is
-/// switched off in the menu.
+/// Keeps the Mac awake, all the way: no idle sleep, no display sleep, and no sleep when
+/// the lid closes. No duration. On stays on, across restarts, until it is switched off
+/// in the menu.
 ///
-/// Two power assertions do the work, the same ones `caffeinate -di` takes. The display
-/// one also keeps the screen saver, and the lock that follows it, from starting.
+/// Two layers do the work.
 ///
-/// Closing the lid still sleeps the Mac. That is a separate path in the power manager
-/// which no assertion holds back; it takes root (`pmset disablesleep`).
+/// Power assertions, the ones `caffeinate -dis` takes, stop idle sleep and keep the
+/// display, the screen saver and the lock that follows it away. They do nothing against
+/// the lid: closing it is a forced sleep that no assertion holds back. That gap is why
+/// the Mac kept sleeping in the bag.
+///
+/// The lid takes the kernel's own off switch, `pmset -a disablesleep 1`. With it on, the
+/// kernel refuses every sleep: lid, Apple menu, power button. The log then says
+/// "System sleep prevented by kPMUserDisabledAllSleep". It needs root, which comes from a
+/// sudoers rule that allows exactly this command and nothing else. Amphetamine's
+/// PowerProtect installed one; when that is gone, Hulpje asks for the password once and
+/// installs its own as `/etc/sudoers.d/hulpje`.
+///
+/// The switch is a system setting that anything can flip back (Amphetamine turns it off
+/// when it quits), so a guard reads the kernel's actual state every few seconds and puts
+/// it back. Quitting Hulpje leaves the switch on; only the menu toggle turns it off.
 @MainActor
 final class KeepAwakeFeature: NSObject, Feature {
     let name = "KeepAwake"
 
     private static let assertionTypes = [
-        "PreventUserIdleDisplaySleep",
-        "PreventUserIdleSystemSleep",
+        kIOPMAssertionTypePreventUserIdleDisplaySleep,
+        kIOPMAssertionTypePreventUserIdleSystemSleep,
+        kIOPMAssertionTypePreventSystemSleep,
     ]
 
+    /// How often the guard checks the kernel. Reading it is one registry lookup, so this
+    /// can be short: it is the longest the lid stays unguarded after something resets it.
+    private static let guardInterval: TimeInterval = 2
+
     private var assertionIDs: [IOPMAssertionID] = []
+    private var guardTimer: Timer?
+    private var isSwitching = false
+    private var isAskingForPassword = false
+    private var hasAskedForPassword = false
 
     var isEnabled: Bool {
         get { isEnabledByDefault }
-        set { setEnabled(newValue) }
+        set {
+            setEnabled(newValue)
+            // Only an explicit switch-off gives the lid back. stop() alone (Quit Hulpje)
+            // leaves the Mac awake.
+            if !newValue { setSleepDisabled(false) }
+        }
     }
 
     func start() {
-        guard isEnabled, assertionIDs.isEmpty else { return }
+        guard isEnabled else { return }
+        takeAssertions()
+        if guardTimer == nil {
+            let timer = Timer(timeInterval: Self.guardInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.enforce() }
+            }
+            timer.tolerance = 0.5
+            RunLoop.main.add(timer, forMode: .common)
+            guardTimer = timer
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil
+            )
+        }
+        enforce()
+    }
+
+    func stop() {
+        guardTimer?.invalidate()
+        guardTimer = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        assertionIDs.forEach { IOPMAssertionRelease($0) }
+        assertionIDs.removeAll()
+    }
+
+    func addMenuItems(to menu: NSMenu) {
+        menu.addItem(
+            "Keep Awake",
+            target: self,
+            action: #selector(toggleEnabled),
+            state: isEnabled ? .on : .off
+        )
+
+        if isEnabled, !Self.isSleepDisabledInKernel {
+            menu.addItem("⚠ Closing the Lid Still Sleeps — Fix…", target: self, action: #selector(fixLid))
+        }
+
+        if isEnabled, isAmphetamineRunning {
+            menu.addItem("Quit Amphetamine", target: self, action: #selector(quitAmphetamine))
+        }
+    }
+
+    // MARK: - Guard
+
+    private func enforce() {
+        guard isEnabled else { return }
+        takeAssertions()
+        guard !Self.isSleepDisabledInKernel, !isSwitching, !isAskingForPassword else { return }
+        NSLog("Hulpje: Keep Awake: the Mac could sleep again, switching sleep off")
+        setSleepDisabled(true)
+    }
+
+    @objc private func didWake() {
+        NSLog("Hulpje: Keep Awake: the Mac woke from sleep")
+        enforce()
+    }
+
+    private func takeAssertions() {
+        guard assertionIDs.isEmpty else { return }
         for type in Self.assertionTypes {
             var id = IOPMAssertionID(0)
             let result = IOPMAssertionCreateWithName(
@@ -44,22 +128,95 @@ final class KeepAwakeFeature: NSObject, Feature {
         }
     }
 
-    func stop() {
-        assertionIDs.forEach { IOPMAssertionRelease($0) }
-        assertionIDs.removeAll()
+    // MARK: - The kernel's sleep switch
+
+    /// What the kernel enforces right now, not what a preferences file says.
+    private static var isSleepDisabledInKernel: Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        let value = IORegistryEntryCreateCFProperty(root, "SleepDisabled" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue()
+        return (value as? Bool) ?? false
     }
 
-    func addMenuItems(to menu: NSMenu) {
-        menu.addItem(
-            "Keep Awake",
-            target: self,
-            action: #selector(toggleEnabled),
-            state: isEnabled ? .on : .off
-        )
-
-        if isEnabled, isAmphetamineRunning {
-            menu.addItem("Quit Amphetamine", target: self, action: #selector(quitAmphetamine))
+    private func setSleepDisabled(_ disabled: Bool) {
+        isSwitching = true
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        // Spelled exactly as the sudoers rule allows it; any other spelling asks for a password.
+        process.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", disabled ? "1" : "0"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { finished in
+            let succeeded = finished.terminationStatus == 0
+            Task { @MainActor [weak self] in self?.didSetSleepDisabled(disabled, succeeded: succeeded) }
         }
+        do {
+            try process.run()
+        } catch {
+            didSetSleepDisabled(disabled, succeeded: false)
+        }
+    }
+
+    private func didSetSleepDisabled(_ disabled: Bool, succeeded: Bool) {
+        isSwitching = false
+        let state = disabled ? "off" : "back on"
+        if succeeded {
+            NSLog("Hulpje: Keep Awake: sleep switched \(state)")
+            return
+        }
+        NSLog("Hulpje: Keep Awake: could not switch sleep \(state), the sudoers rule is missing")
+        // Ask once per launch on our own; the menu item asks again on request.
+        if disabled, !hasAskedForPassword { installSudoRule() }
+    }
+
+    /// Installs Hulpje's own sudoers rule behind the system password dialog, and switches
+    /// sleep off in the same go. `visudo -c` checks the rule before it goes live, so a bad
+    /// line can never lock sudo.
+    private func installSudoRule() {
+        guard !isAskingForPassword else { return }
+        isAskingForPassword = true
+        hasAskedForPassword = true
+
+        let rule = "\(NSUserName()) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0"
+        let shell = [
+            "f=$(/usr/bin/mktemp)",
+            "&& printf '%s\\n' '\(rule)' > \"$f\"",
+            "&& /usr/sbin/visudo -cqf \"$f\"",
+            "&& /usr/bin/install -m 0440 -o root -g wheel \"$f\" /etc/sudoers.d/hulpje;",
+            "/bin/rm -f \"$f\";",
+            "/usr/bin/pmset -a disablesleep 1",
+        ].joined(separator: " ")
+        let escaped = shell
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(escaped)\" with administrator privileges "
+            + "with prompt \"Hulpje keeps your Mac awake, also with the lid closed. That takes your password once.\""
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { finished in
+            let status = finished.terminationStatus
+            Task { @MainActor [weak self] in
+                self?.isAskingForPassword = false
+                NSLog("Hulpje: Keep Awake: password dialog finished (\(status))")
+                self?.enforce()
+            }
+        }
+        do {
+            try process.run()
+        } catch {
+            isAskingForPassword = false
+            NSLog("Hulpje: Keep Awake: could not open the password dialog (\(error))")
+        }
+    }
+
+    @objc private func fixLid() {
+        installSudoRule()
     }
 
     // MARK: - Amphetamine
@@ -71,6 +228,8 @@ final class KeepAwakeFeature: NSObject, Feature {
     }
 
     @objc private func quitAmphetamine() {
+        // Amphetamine switches the kernel's sleep switch off on its way out; the guard
+        // puts it back within a few seconds.
         NSRunningApplication.runningApplications(withBundleIdentifier: Self.amphetamineBundleID)
             .forEach { $0.terminate() }
     }
