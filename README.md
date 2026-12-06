@@ -8,7 +8,7 @@ a dictation tool; it is now a place to keep adding things.
 | **Dictation** | Hold a hotkey, speak, get the transcript pasted at the cursor | `⌃⌥⌘Space` |
 | **Windows** | Tile the focused window, a drop-in for the retired Spectacle | `⌘⌥←` `⌘⌥→` `⌘⌥↑` `⌘⌥↓` `⌘⌥F` `⌘⌥C` `⌘⌥Z` |
 | **Menu Bar** | Collapse the third-party menu bar icons, like Ice or Dozer | click the chevron |
-| **Keep Awake** | Neither the Mac nor the display sleeps while it is on, not even with the lid closed; a guard puts it back if anything switches it off | menu toggle |
+| **Keep Awake** | Neither the Mac nor the display sleeps while it is on, not even with the lid closed; a guard puts it back if anything switches it off. A cup next to the menu bar icon shows it is on; the menu shows since when the Mac has been awake and the battery | switch at the top of the menu |
 
 Every feature can be switched off from the menu, so it can live alongside the app it
 replaces while you decide.

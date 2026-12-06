@@ -23,9 +23,22 @@ import IOKit.pwr_mgt
 /// The switch is a system setting that anything can flip back (Amphetamine turns it off
 /// when it quits), so a guard reads the kernel's actual state every few seconds and puts
 /// it back. Quitting Hulpje leaves the switch on; only the menu toggle turns it off.
+///
+/// The state is visible without opening anything: while the Mac is held awake a cup
+/// stands next to Hulpje's icon in the menu bar, and a warning sign when the lid would
+/// still put it to sleep.
 @MainActor
 final class KeepAwakeFeature: NSObject, Feature {
     let name = "KeepAwake"
+
+    enum Status {
+        /// Switched off in the menu: the Mac sleeps as usual.
+        case off
+        /// Switched on, and the kernel refuses every sleep, lid included.
+        case awake
+        /// Switched on, but the kernel's switch is not set (yet): the lid still sleeps.
+        case lidSleeps
+    }
 
     private static let assertionTypes = [
         kIOPMAssertionTypePreventUserIdleDisplaySleep,
@@ -43,6 +56,15 @@ final class KeepAwakeFeature: NSObject, Feature {
     private var isAskingForPassword = false
     private var hasAskedForPassword = false
 
+    /// Redraws the menu bar icon. Called only when `status` changes.
+    private let refresh: () -> Void
+    private var publishedStatus: Status?
+
+    init(refresh: @escaping () -> Void) {
+        self.refresh = refresh
+        super.init()
+    }
+
     var isEnabled: Bool {
         get { isEnabledByDefault }
         set {
@@ -50,7 +72,29 @@ final class KeepAwakeFeature: NSObject, Feature {
             // Only an explicit switch-off gives the lid back. stop() alone (Quit Hulpje)
             // leaves the Mac awake.
             if !newValue { setSleepDisabled(false) }
+            publish()
         }
+    }
+
+    var status: Status {
+        guard isEnabled else { return .off }
+        return Self.isSleepDisabledInKernel ? .awake : .lidSleeps
+    }
+
+    /// The symbol next to Hulpje's own in the menu bar; nil while switched off.
+    var menuBarSymbol: String? {
+        switch status {
+        case .off: return nil
+        case .awake: return "cup.and.saucer.fill"
+        case .lidSleeps: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func publish() {
+        let current = status
+        guard current != publishedStatus else { return }
+        publishedStatus = current
+        refresh()
     }
 
     func start() {
@@ -79,15 +123,34 @@ final class KeepAwakeFeature: NSObject, Feature {
     }
 
     func addMenuItems(to menu: NSMenu) {
-        menu.addItem(
-            "Keep Awake",
-            target: self,
-            action: #selector(toggleEnabled),
-            state: isEnabled ? .on : .off
-        )
+        let current = status
+        let view: KeepAwakeMenuView
+        switch current {
+        case .awake:
+            view = KeepAwakeMenuView(
+                isOn: true, symbol: "cup.and.saucer.fill", badge: .controlAccentColor, glyph: .white,
+                lines: [.init(text: "On, also with the lid closed")] + Self.detailLines,
+                onToggle: { [weak self] in self?.isEnabled.toggle() }
+            )
+        case .lidSleeps:
+            view = KeepAwakeMenuView(
+                isOn: true, symbol: "exclamationmark.triangle.fill", badge: .systemOrange, glyph: .white,
+                lines: [.init(text: "On, but closing the lid still sleeps", isWarning: true)] + Self.detailLines,
+                onToggle: { [weak self] in self?.isEnabled.toggle() }
+            )
+        case .off:
+            view = KeepAwakeMenuView(
+                isOn: false, symbol: "cup.and.saucer", badge: .quaternaryLabelColor, glyph: .secondaryLabelColor,
+                lines: [.init(text: "Off, the Mac sleeps as usual")],
+                onToggle: { [weak self] in self?.isEnabled.toggle() }
+            )
+        }
+        let item = NSMenuItem()
+        item.view = view
+        menu.addItem(item)
 
-        if isEnabled, !Self.isSleepDisabledInKernel {
-            menu.addItem("⚠ Closing the Lid Still Sleeps — Fix…", target: self, action: #selector(fixLid))
+        if current == .lidSleeps {
+            menu.addItem("Fix Closing the Lid…", target: self, action: #selector(fixLid))
         }
 
         if isEnabled, isAmphetamineRunning {
@@ -95,9 +158,58 @@ final class KeepAwakeFeature: NSObject, Feature {
         }
     }
 
+    // MARK: - What the menu shows
+
+    /// Since when the Mac has been awake without a break, and the battery.
+    private static var detailLines: [KeepAwakeMenuView.Line] {
+        let since = awakeSince
+        var lines = [KeepAwakeMenuView.Line(text: "Awake since \(clockTime(since)), \(duration(Date().timeIntervalSince(since)))")]
+        if let battery = Battery.current {
+            if battery.isLow {
+                lines.append(.init(text: "Battery \(battery.percent)%: plug in, at 0% the Mac shuts off", isWarning: true))
+            } else if battery.isCharging {
+                lines.append(.init(text: "Battery \(battery.percent)%, charging"))
+            } else if battery.isOnPower {
+                lines.append(.init(text: "Battery \(battery.percent)%, on power"))
+            } else if let minutes = battery.minutesLeft {
+                lines.append(.init(text: "Battery \(battery.percent)%, \(duration(TimeInterval(minutes * 60))) left"))
+            } else {
+                lines.append(.init(text: "Battery \(battery.percent)%"))
+            }
+        }
+        return lines
+    }
+
+    /// The last time the Mac woke or booted, from the kernel. It moves only when the Mac
+    /// actually slept, so it doubles as proof that nothing put it to sleep.
+    private static var awakeSince: Date {
+        func read(_ name: String) -> Date? {
+            var value = timeval()
+            var size = MemoryLayout<timeval>.size
+            guard sysctlbyname(name, &value, &size, nil, 0) == 0, value.tv_sec > 0 else { return nil }
+            return Date(timeIntervalSince1970: TimeInterval(value.tv_sec))
+        }
+        return [read("kern.boottime"), read("kern.waketime")].compactMap { $0 }.max() ?? Date()
+    }
+
+    private static func clockTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate(Calendar.current.isDateInToday(date) ? "jmm" : "MMMdjmm")
+        return formatter.string(from: date)
+    }
+
+    private static func duration(_ seconds: TimeInterval) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = seconds < 60 ? [.second] : [.day, .hour, .minute]
+        formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 2
+        return formatter.string(from: seconds) ?? ""
+    }
+
     // MARK: - Guard
 
     private func enforce() {
+        defer { publish() }
         guard isEnabled else { return }
         takeAssertions()
         guard !Self.isSleepDisabledInKernel, !isSwitching, !isAskingForPassword else { return }
@@ -161,6 +273,7 @@ final class KeepAwakeFeature: NSObject, Feature {
 
     private func didSetSleepDisabled(_ disabled: Bool, succeeded: Bool) {
         isSwitching = false
+        defer { publish() }
         let state = disabled ? "off" : "back on"
         if succeeded {
             NSLog("Hulpje: Keep Awake: sleep switched \(state)")
@@ -232,9 +345,5 @@ final class KeepAwakeFeature: NSObject, Feature {
         // puts it back within a few seconds.
         NSRunningApplication.runningApplications(withBundleIdentifier: Self.amphetamineBundleID)
             .forEach { $0.terminate() }
-    }
-
-    @objc private func toggleEnabled() {
-        isEnabled.toggle()
     }
 }
